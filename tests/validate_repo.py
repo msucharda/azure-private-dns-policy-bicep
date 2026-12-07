@@ -93,13 +93,16 @@ def check_bicep_build() -> None:
 
         arm = json.loads(policy_out.read_text(encoding="utf-8"))
 
-        # Verify leading '[' inside vendored policy rules and initiative parameters is ARM-escaped ('[[')
-        fxv_values = [v for k, v in arm["variables"].items() if k.startswith("$fxv#")]
-        assert len(fxv_values) == 4, f"Expected 4 loadJsonContent variables, found {len(fxv_values)}"
+        # Verify no variables.copy loop re-evaluates policy expressions, and initiative uses json(replace(...))
+        assert "copy" not in arm["variables"], "Unexpected variables.copy loop in compiled policy template (would trigger ARM double-evaluation of policy expressions)."
+        assert "json(replace(" in arm["variables"]["initiativeJson"], f"Expected json(replace(...)) for initiativeJson, got: {arm['variables']['initiativeJson']}"
 
-        initiative_var = next(v for v in fxv_values if v.get("name") == "Deploy-Private-DNS-Zones")
-        sample_effect = initiative_var["properties"]["policyDefinitions"][0]["parameters"]["effect"]["value"]
-        assert sample_effect == "[[parameters('effect')]", f"Unexpected ARM escaping for initiative effect: {sample_effect!r}"
+        # Verify leading '[' inside vendored custom policy definitions is ARM-escaped ('[[')
+        fxv_dicts = [v for k, v in arm["variables"].items() if k.startswith("$fxv#") and isinstance(v, dict)]
+        assert len(fxv_dicts) == 3, f"Expected 3 loadJsonContent custom policy variables, found {len(fxv_dicts)}"
+        cog_var = next(v for v in fxv_dicts if v.get("name") == "Deploy-Private-DNS-CognitiveServices")
+        sample_loc = cog_var["properties"]["policyRule"]["then"]["details"]["deployment"]["properties"]["parameters"]["location"]["value"]
+        assert sample_loc == "[[field('location')]", f"Unexpected ARM escaping for custom policy definition: {sample_loc!r}"
 
         # Verify initiative resource depends on all 3 custom definitions
         set_def = next(r for r in arm["resources"] if r["type"] == "Microsoft.Authorization/policySetDefinitions")

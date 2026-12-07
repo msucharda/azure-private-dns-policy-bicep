@@ -88,7 +88,12 @@ $paramObject = @{
     }
 }
 
-$tempParamFile = Join-Path ([System.IO.Path]::GetTempPath()) "caf-dns-zones-params-$([guid]::NewGuid().ToString('N')).json"
+$tempDir = if ($env:LOCALAPPDATA -and (Test-Path (Join-Path $env:LOCALAPPDATA 'Temp'))) {
+    Join-Path $env:LOCALAPPDATA 'Temp'
+} else {
+    [System.IO.Path]::GetTempPath()
+}
+$tempParamFile = Join-Path $tempDir "caf-dns-zones-params-$([guid]::NewGuid().ToString('N')).json"
 try {
     $paramObject | ConvertTo-Json -Depth 10 | Set-Content -Path $tempParamFile -Encoding utf8
 
@@ -127,6 +132,6 @@ try {
 }
 finally {
     if (Test-Path $tempParamFile) {
-        Remove-Item $tempParamFile -Force -ErrorAction SilentlyContinue
+        try { [System.IO.File]::Delete($tempParamFile) } catch { }
     }
 }

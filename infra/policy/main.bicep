@@ -65,22 +65,24 @@ param createRoleAssignments bool = true
 var cognitiveDefJson = loadJsonContent('definitions/Deploy-Private-DNS-CognitiveServices.json')
 var genericDefJson = loadJsonContent('definitions/Deploy-Private-DNS-Generic.json')
 var genericMultiZoneDefJson = loadJsonContent('definitions/Deploy-Private-DNS-Generic-MultiZone.json')
-var initiativeJson = loadJsonContent('definitions/Deploy-Private-DNS-Zones.json')
+
+// Load initiative as raw text, rewrite the upstream placeholder MG ID, then parse with json()
+// so ARM never re-evaluates policy expressions ([parameters('effect')], [if(...)]) through a copy loop.
+var upstreamPlaceholderPrefix = '/providers/Microsoft.Management/managementGroups/contoso/providers/Microsoft.Authorization/policyDefinitions/'
+var targetMgPolicyDefPrefix = '${managementGroup().id}/providers/Microsoft.Authorization/policyDefinitions/'
+var initiativeJson = json(
+  replace(
+    loadTextContent('definitions/Deploy-Private-DNS-Zones.json'),
+    upstreamPlaceholderPrefix,
+    targetMgPolicyDefPrefix
+  )
+)
 
 // Built-in role: Network Contributor (used at target Management Group scope for simplified RBAC model)
 var networkContributorRoleId = tenantResourceId(
   'Microsoft.Authorization/roleDefinitions',
   '4d97b98b-1d4f-4787-a291-c67834d212e7'
 )
-
-var upstreamPlaceholderPrefix = '/providers/Microsoft.Management/managementGroups/contoso/providers/Microsoft.Authorization/policyDefinitions/'
-var targetMgPolicyDefPrefix = '${managementGroup().id}/providers/Microsoft.Authorization/policyDefinitions/'
-
-var resolvedPolicyDefinitions = [
-  for def in initiativeJson.properties.policyDefinitions: union(def, {
-    policyDefinitionId: replace(def.policyDefinitionId, upstreamPlaceholderPrefix, targetMgPolicyDefPrefix)
-  })
-]
 
 resource policyDefCognitiveServices 'Microsoft.Authorization/policyDefinitions@2023-04-01' = {
   name: cognitiveDefJson.name
@@ -129,7 +131,7 @@ resource policyInitiative 'Microsoft.Authorization/policySetDefinitions@2023-04-
     policyType: 'Custom'
     metadata: initiativeJson.properties.metadata
     parameters: initiativeJson.properties.parameters
-    policyDefinitions: resolvedPolicyDefinitions
+    policyDefinitions: initiativeJson.properties.policyDefinitions
   }
   dependsOn: [
     policyDefCognitiveServices

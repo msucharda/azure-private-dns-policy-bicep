@@ -82,6 +82,11 @@ foreach ($sub in $subs) {
 
     if ($matching.Count -gt 0) {
         foreach ($ex in $matching) {
+            $expires = if ($ex.properties.PSObject.Properties.Name -contains 'expiresOn' -and $null -ne $ex.properties.expiresOn) {
+                $ex.properties.expiresOn
+            } else {
+                'Never'
+            }
             $report += [PSCustomObject]@{
                 SubscriptionName      = $sub.DisplayName
                 SubscriptionId        = $sub.SubscriptionId
@@ -89,7 +94,7 @@ foreach ($sub in $subs) {
                 Status                = 'Exempt'
                 ExemptionName         = $ex.name
                 Category              = $ex.properties.exemptionCategory
-                ExpiresOn             = $ex.properties.expiresOn
+                ExpiresOn             = $expires
             }
         }
     }
