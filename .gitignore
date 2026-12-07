@@ -1,0 +1,8 @@
+# Local deployment snapshots and customer parameter overrides
+existing-subscriptions.json
+*.local.bicepparam
+*.local.json
+*.compiled.json
+__pycache__/
+*.pyc
+.DS_Store
