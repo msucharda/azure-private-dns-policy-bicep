@@ -7,7 +7,8 @@
     2. Safety check verifies existing subscriptions under the target Management Group are explicitly exempted (unless -AllowNoExemptions is passed).
     3. Deploys infra/policy/main.bicep at Management Group scope:
        - 3 custom ALZ v2.6.1 policy definitions (CognitiveServices/Foundry 3-zone, Generic, Generic-MultiZone)
-       - 71-policy ALZ v2.6.1 Deploy-Private-DNS-Zones initiative
+       - ALZ v2.6.1 Deploy-Private-DNS-Zones initiative extended with location-scoped regional policies
+         (Backup, Container Apps, Data Explorer, Managed Prometheus) for DnsZoneRegion plus AdditionalDnsZoneRegions
        - MG-scoped Policy Assignment with System-Assigned Managed Identity
        - Simplified RBAC: Network Contributor on target MG + Private DNS Zone Contributor on hub DNS RG
        - Explicit Waiver Policy Exemptions on every existing subscription listed in -ExemptSubscriptionIds / -ExemptionsFile
@@ -19,6 +20,7 @@
       -DnsZoneSubscriptionId "00000000-0000-0000-0000-000000000000" `
       -DnsZoneResourceGroupName "rg-connectivity-private-dns" `
       -DnsZoneRegion "westeurope" `
+      -AdditionalDnsZoneRegions @("swedencentral") `
       -ExemptionsFile ".\existing-subscriptions.json" `
       -WhatIf
 #>
@@ -39,6 +41,9 @@ param(
     [Parameter(Mandatory)]
     [ValidateNotNullOrEmpty()]
     [string]$DnsZoneRegion,
+
+    [Alias('AdditionalRegions')]
+    [string[]]$AdditionalDnsZoneRegions = @(),
 
     [string]$IdentityLocation = $DnsZoneRegion,
 
@@ -90,10 +95,26 @@ if (-not (Get-Command az -ErrorAction SilentlyContinue)) {
 $regionLower = $DnsZoneRegion.ToLowerInvariant()
 $initiative = Get-Content -Path $initiativeFile -Raw | ConvertFrom-Json
 $regionCodes = $initiative.properties.parameters.dnzZoneRegionShortNames.defaultValue
-if (-not ($regionCodes.PSObject.Properties.Name -contains $regionLower) -or $regionLower -eq 'changeme') {
-    throw "DnsZoneRegion '$DnsZoneRegion' is not supported by Deploy-Private-DNS-Zones.json."
+
+$additionalRegionsList = [System.Collections.Generic.List[string]]::new()
+$seenRegions = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+$allRegionsList = [System.Collections.Generic.List[string]]::new()
+
+foreach ($region in (@($DnsZoneRegion) + @($AdditionalDnsZoneRegions))) {
+    if ([string]::IsNullOrWhiteSpace($region)) { continue }
+    $norm = $region.Trim().ToLowerInvariant()
+    if (-not ($regionCodes.PSObject.Properties.Name -contains $norm) -or $norm -eq 'changeme') {
+        throw "Region '$region' is not supported by Deploy-Private-DNS-Zones.json."
+    }
+    if ($seenRegions.Add($norm)) {
+        [void]$allRegionsList.Add($norm)
+        if ($norm -ne $regionLower) {
+            [void]$additionalRegionsList.Add($norm)
+        }
+    }
 }
-$regionCode = $regionCodes.$regionLower
+$normalizedRegions = @($allRegionsList)
+$additionalRegionsNormalized = @($additionalRegionsList)
 
 # Merge exempt subscription IDs from CLI parameter and optional snapshot file
 $resolvedExemptIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -111,7 +132,7 @@ if (-not [string]::IsNullOrWhiteSpace($ExemptionsFile)) {
 }
 $exemptArray = @($resolvedExemptIds | Sort-Object)
 
-# Preflight 1: verify all required ALZ Private DNS zones already exist in the hub RG
+# Preflight 1: verify all required ALZ + multi-region Private DNS zones already exist in the hub RG
 if (-not $SkipZonePreflight) {
     Write-Host "Preflight: verifying centralized Private DNS zones in '$DnsZoneSubscriptionId/$DnsZoneResourceGroupName'..." -ForegroundColor Cyan
     $zonesJson = az network private-dns zone list `
@@ -126,21 +147,30 @@ if (-not $SkipZonePreflight) {
     $existingZones = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($z in @($zonesJson | ConvertFrom-Json)) { [void]$existingZones.Add($z) }
 
-    $requiredZones = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $zoneTemplates = [System.Collections.Generic.List[string]]::new()
     foreach ($prop in $initiative.properties.parameters.dnsZoneNames.defaultValue.PSObject.Properties) {
         $tpl = [string]$prop.Value
-        if ([string]::IsNullOrWhiteSpace($tpl)) { continue }
-        $resolved = $tpl.Replace('{regionName}', $regionLower).Replace('{regionCode}', $regionCode)
-        [void]$requiredZones.Add($resolved)
+        if (-not [string]::IsNullOrWhiteSpace($tpl)) { [void]$zoneTemplates.Add($tpl) }
+    }
+    [void]$zoneTemplates.Add('privatelink.{regionName}.azurecontainerapps.io')
+    [void]$zoneTemplates.Add('privatelink.{regionName}.prometheus.monitor.azure.com')
+
+    $requiredZones = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($region in $normalizedRegions) {
+        $code = $regionCodes.$region
+        foreach ($tpl in $zoneTemplates) {
+            $resolved = $tpl.Replace('{regionName}', $region).Replace('{regionCode}', $code)
+            [void]$requiredZones.Add($resolved)
+        }
     }
 
     $missingZones = @($requiredZones | Where-Object { -not $existingZones.Contains($_) } | Sort-Object)
     if ($missingZones.Count -gt 0) {
-        Write-Host "Missing $($missingZones.Count) required ALZ Private DNS zone(s) in '$DnsZoneResourceGroupName':" -ForegroundColor Red
+        Write-Host "Missing $($missingZones.Count) required Private DNS zone(s) in '$DnsZoneResourceGroupName' for regions [$($normalizedRegions -join ', ')]:" -ForegroundColor Red
         $missingZones | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
-        throw 'Run .\scripts\01-Deploy-PrivateDnsZones.ps1 before deploying the policy initiative (or pass -SkipZonePreflight to override).'
+        throw 'Run .\scripts\01-Deploy-PrivateDnsZones.ps1 (with matching -PrimaryRegion and -AdditionalRegions) before deploying the policy initiative, or pass -SkipZonePreflight to override.'
     }
-    Write-Host "  Preflight OK: all $($requiredZones.Count) ALZ Private DNS zones exist (found $($existingZones.Count) total zones in RG)." -ForegroundColor Green
+    Write-Host "  Preflight OK: all $($requiredZones.Count) required Private DNS zones exist for [$($normalizedRegions -join ', ')] (found $($existingZones.Count) total zones in RG)." -ForegroundColor Green
 }
 
 # Preflight 2: safety check so existing subscriptions are not forgotten
@@ -156,7 +186,7 @@ if ($exemptArray.Count -eq 0 -and -not $AllowNoExemptions) {
 }
 
 Write-Host "Target Management Group : $ManagementGroupId" -ForegroundColor Cyan
-Write-Host "Hub DNS Resource Group  : $DnsZoneSubscriptionId / $DnsZoneResourceGroupName (region=$regionLower)" -ForegroundColor Cyan
+Write-Host "Hub DNS Resource Group  : $DnsZoneSubscriptionId / $DnsZoneResourceGroupName (regions=$($normalizedRegions -join ', '))" -ForegroundColor Cyan
 Write-Host "Policy Assignment       : $PolicyAssignmentName (effect=$PolicyEffect, enforcementMode=$EnforcementMode)" -ForegroundColor Cyan
 Write-Host "Exempted Subscriptions  : $($exemptArray.Count)" -ForegroundColor Cyan
 Write-Host "Remediation Tasks       : None (new subscriptions / new Private Endpoints only)" -ForegroundColor Cyan
@@ -168,6 +198,7 @@ $paramObject = @{
         dnsZoneSubscriptionId    = @{ value = $DnsZoneSubscriptionId }
         dnsZoneResourceGroupName = @{ value = $DnsZoneResourceGroupName }
         dnsZoneRegion            = @{ value = $regionLower }
+        additionalDnsZoneRegions = @{ value = @($additionalRegionsNormalized) }
         identityLocation         = @{ value = $IdentityLocation.ToLowerInvariant() }
         policyAssignmentName     = @{ value = $PolicyAssignmentName }
         policyEffect             = @{ value = $PolicyEffect }
@@ -224,6 +255,7 @@ try {
         Write-Host "  Managed Identity ID  : $($outputs.policyAssignmentPrincipalId.value)"
         Write-Host "  MG RBAC Assignment   : $($outputs.mgNetworkContributorRoleAssignmentId.value)"
         Write-Host "  DNS RG RBAC          : $($outputs.hubDnsRgRoleAssignmentId.value)"
+        Write-Host "  Configured Regions   : $(@($outputs.configuredDnsZoneRegions.value) -join ', ')"
 
         $deployedExemptions = @($outputs.deployedExemptions.value)
         Write-Host "`nDeployed Policy Exemptions ($($deployedExemptions.Count)):" -ForegroundColor Green
