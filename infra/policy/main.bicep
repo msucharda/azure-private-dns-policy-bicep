@@ -9,6 +9,9 @@ param dnsZoneResourceGroupName string
 @description('Primary Azure region used by the ALZ initiative to resolve regional zone templates ({regionName}, {regionCode}). Must match primaryRegion used when creating the DNS zones.')
 param dnsZoneRegion string
 
+@description('Optional additional Azure regions for multi-region environments (e.g., [\'swedencentral\']). Location-scoped regional Private DNS policies (Backup, Container Apps, Data Explorer, Managed Prometheus) are generated for dnsZoneRegion plus every region listed here.')
+param additionalDnsZoneRegions array = []
+
 @description('Azure region for the Policy Assignment System-Assigned Managed Identity metadata (e.g., westeurope, germanywestcentral, swedencentral).')
 param identityLocation string = dnsZoneRegion
 
@@ -78,6 +81,157 @@ var initiativeJson = json(
   )
 )
 
+var normalizedDnsZoneRegions = union(
+  [toLower(dnsZoneRegion)],
+  map(additionalDnsZoneRegions, r => toLower(r))
+)
+
+// Exclude the built-in preview Backup policy (af783da1-4ad1-42be-800d-d19c70038820) because it has no
+// location filter and binds every Backup Private Endpoint across all regions to a single regional zone.
+var globalPolicyDefinitions = filter(
+  initiativeJson.properties.policyDefinitions,
+  p => p.policyDefinitionReferenceId != 'DINE-Private-DNS-Azure-Site-Recovery-Backup'
+)
+
+var genericMultiZonePolicyDefId = '${targetMgPolicyDefPrefix}${genericMultiZoneDefJson.name}'
+
+// Generate mutually exclusive, location-scoped regional Private DNS policies for every configured region.
+// Uses map() + flatten() rather than a for-loop variable to avoid ARM variables.copy double-evaluation.
+var regionalPolicyDefinitions = flatten(
+  map(normalizedDnsZoneRegions, region => [
+    {
+      definitionVersion: '1.*.*'
+      groupNames: []
+      policyDefinitionId: genericMultiZonePolicyDefId
+      policyDefinitionReferenceId: 'DINE-Private-DNS-Azure-Backup-${region}'
+      parameters: {
+        effect: {
+          value: '[parameters(\'effect\')]'
+        }
+        resourceType: {
+          value: 'Microsoft.RecoveryServices/vaults'
+        }
+        groupId: {
+          value: 'AzureBackup'
+        }
+        location: {
+          value: region
+        }
+        privateDnsZoneId: {
+          value: '[if(equals(parameters(\'dnsZoneSubscriptionId\'), \'\'), parameters(\'azureSiteRecoveryBackupPrivateDnsZoneId\'), format(\'/subscriptions/{0}/resourceGroups/{1}/providers/{2}/{3}\', parameters(\'dnsZoneSubscriptionId\'), toLower(parameters(\'dnsZoneResourceGroupName\')), parameters(\'dnsZoneResourceType\'), replace(replace(parameters(\'dnsZoneNames\').azureSiteRecoveryBackupPrivateDnsZoneId, \'{regionName}\', \'${region}\'), \'{regionCode}\', parameters(\'dnzZoneRegionShortNames\')[\'${region}\'])))]'
+        }
+        privateDnsZoneId2: {
+          value: '[if(equals(parameters(\'dnsZoneSubscriptionId\'), \'\'), parameters(\'azureSiteRecoveryBlobPrivateDnsZoneId\'), format(\'/subscriptions/{0}/resourceGroups/{1}/providers/{2}/{3}\', parameters(\'dnsZoneSubscriptionId\'), toLower(parameters(\'dnsZoneResourceGroupName\')), parameters(\'dnsZoneResourceType\'), parameters(\'dnsZoneNames\').azureSiteRecoveryBlobPrivateDnsZoneId))]'
+        }
+        privateDnsZoneId3: {
+          value: '[if(equals(parameters(\'dnsZoneSubscriptionId\'), \'\'), parameters(\'azureSiteRecoveryQueuePrivateDnsZoneId\'), format(\'/subscriptions/{0}/resourceGroups/{1}/providers/{2}/{3}\', parameters(\'dnsZoneSubscriptionId\'), toLower(parameters(\'dnsZoneResourceGroupName\')), parameters(\'dnsZoneResourceType\'), parameters(\'dnsZoneNames\').azureSiteRecoveryQueuePrivateDnsZoneId))]'
+        }
+        privateDnsZoneId4: {
+          value: '[\'\']'
+        }
+      }
+    }
+    {
+      definitionVersion: '1.*.*'
+      groupNames: []
+      policyDefinitionId: genericMultiZonePolicyDefId
+      policyDefinitionReferenceId: 'DINE-Private-DNS-Azure-ContainerApps-${region}'
+      parameters: {
+        effect: {
+          value: '[parameters(\'effect\')]'
+        }
+        resourceType: {
+          value: 'Microsoft.App/managedEnvironments'
+        }
+        groupId: {
+          value: 'managedEnvironments'
+        }
+        location: {
+          value: region
+        }
+        privateDnsZoneId: {
+          value: '[if(equals(parameters(\'dnsZoneSubscriptionId\'), \'\'), \'\', format(\'/subscriptions/{0}/resourceGroups/{1}/providers/{2}/privatelink.${region}.azurecontainerapps.io\', parameters(\'dnsZoneSubscriptionId\'), toLower(parameters(\'dnsZoneResourceGroupName\')), parameters(\'dnsZoneResourceType\')))]'
+        }
+        privateDnsZoneId2: {
+          value: '[\'\']'
+        }
+        privateDnsZoneId3: {
+          value: '[\'\']'
+        }
+        privateDnsZoneId4: {
+          value: '[\'\']'
+        }
+      }
+    }
+    {
+      definitionVersion: '1.*.*'
+      groupNames: []
+      policyDefinitionId: genericMultiZonePolicyDefId
+      policyDefinitionReferenceId: 'DINE-Private-DNS-Azure-DataExplorer-${region}'
+      parameters: {
+        effect: {
+          value: '[parameters(\'effect\')]'
+        }
+        resourceType: {
+          value: 'Microsoft.Kusto/clusters'
+        }
+        groupId: {
+          value: 'cluster'
+        }
+        location: {
+          value: region
+        }
+        privateDnsZoneId: {
+          value: '[if(equals(parameters(\'dnsZoneSubscriptionId\'), \'\'), \'\', format(\'/subscriptions/{0}/resourceGroups/{1}/providers/{2}/{3}\', parameters(\'dnsZoneSubscriptionId\'), toLower(parameters(\'dnsZoneResourceGroupName\')), parameters(\'dnsZoneResourceType\'), replace(replace(parameters(\'dnsZoneNames\').azureDataExplorerPrivateDnsZoneId, \'{regionName}\', \'${region}\'), \'{regionCode}\', parameters(\'dnzZoneRegionShortNames\')[\'${region}\'])))]'
+        }
+        privateDnsZoneId2: {
+          value: '[if(equals(parameters(\'dnsZoneSubscriptionId\'), \'\'), parameters(\'azureStorageBlobPrivateDnsZoneId\'), format(\'/subscriptions/{0}/resourceGroups/{1}/providers/{2}/{3}\', parameters(\'dnsZoneSubscriptionId\'), toLower(parameters(\'dnsZoneResourceGroupName\')), parameters(\'dnsZoneResourceType\'), parameters(\'dnsZoneNames\').azureStorageBlobPrivateDnsZoneId))]'
+        }
+        privateDnsZoneId3: {
+          value: '[if(equals(parameters(\'dnsZoneSubscriptionId\'), \'\'), parameters(\'azureStorageQueuePrivateDnsZoneId\'), format(\'/subscriptions/{0}/resourceGroups/{1}/providers/{2}/{3}\', parameters(\'dnsZoneSubscriptionId\'), toLower(parameters(\'dnsZoneResourceGroupName\')), parameters(\'dnsZoneResourceType\'), parameters(\'dnsZoneNames\').azureStorageQueuePrivateDnsZoneId))]'
+        }
+        privateDnsZoneId4: {
+          value: '[if(equals(parameters(\'dnsZoneSubscriptionId\'), \'\'), parameters(\'azureStorageTablePrivateDnsZoneId\'), format(\'/subscriptions/{0}/resourceGroups/{1}/providers/{2}/{3}\', parameters(\'dnsZoneSubscriptionId\'), toLower(parameters(\'dnsZoneResourceGroupName\')), parameters(\'dnsZoneResourceType\'), parameters(\'dnsZoneNames\').azureStorageTablePrivateDnsZoneId))]'
+        }
+      }
+    }
+    {
+      definitionVersion: '1.*.*'
+      groupNames: []
+      policyDefinitionId: genericMultiZonePolicyDefId
+      policyDefinitionReferenceId: 'DINE-Private-DNS-Azure-Prometheus-${region}'
+      parameters: {
+        effect: {
+          value: '[parameters(\'effect\')]'
+        }
+        resourceType: {
+          value: 'Microsoft.Monitor/accounts'
+        }
+        groupId: {
+          value: 'prometheusMetrics'
+        }
+        location: {
+          value: region
+        }
+        privateDnsZoneId: {
+          value: '[if(equals(parameters(\'dnsZoneSubscriptionId\'), \'\'), \'\', format(\'/subscriptions/{0}/resourceGroups/{1}/providers/{2}/privatelink.${region}.prometheus.monitor.azure.com\', parameters(\'dnsZoneSubscriptionId\'), toLower(parameters(\'dnsZoneResourceGroupName\')), parameters(\'dnsZoneResourceType\')))]'
+        }
+        privateDnsZoneId2: {
+          value: '[\'\']'
+        }
+        privateDnsZoneId3: {
+          value: '[\'\']'
+        }
+        privateDnsZoneId4: {
+          value: '[\'\']'
+        }
+      }
+    }
+  ])
+)
+
+var combinedPolicyDefinitions = concat(globalPolicyDefinitions, regionalPolicyDefinitions)
+
 // Built-in role: Network Contributor (used at target Management Group scope for simplified RBAC model)
 var networkContributorRoleId = tenantResourceId(
   'Microsoft.Authorization/roleDefinitions',
@@ -131,7 +285,7 @@ resource policyInitiative 'Microsoft.Authorization/policySetDefinitions@2023-04-
     policyType: 'Custom'
     metadata: initiativeJson.properties.metadata
     parameters: initiativeJson.properties.parameters
-    policyDefinitions: initiativeJson.properties.policyDefinitions
+    policyDefinitions: combinedPolicyDefinitions
   }
   dependsOn: [
     policyDefCognitiveServices
@@ -230,3 +384,6 @@ output hubDnsRgRoleAssignmentId string = createRoleAssignments ? hubDnsRgRbac!.o
 
 @description('List of deployed subscription-level Policy Exemptions.')
 output deployedExemptions array = [for (subId, idx) in exemptSubscriptionIds: subscriptionExemptions[idx].outputs.exemption]
+
+@description('Azure regions configured for location-scoped regional Private DNS policies.')
+output configuredDnsZoneRegions array = normalizedDnsZoneRegions

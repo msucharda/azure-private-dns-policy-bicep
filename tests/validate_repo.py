@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -97,6 +98,34 @@ def check_bicep_build() -> None:
         assert "copy" not in arm["variables"], "Unexpected variables.copy loop in compiled policy template (would trigger ARM double-evaluation of policy expressions)."
         assert "json(replace(" in arm["variables"]["initiativeJson"], f"Expected json(replace(...)) for initiativeJson, got: {arm['variables']['initiativeJson']}"
 
+        # Verify multi-region parameter and location-scoped regional policy expansion
+        assert "additionalDnsZoneRegions" in arm["parameters"], "Expected additionalDnsZoneRegions parameter in policy template."
+        global_expr = arm["variables"]["globalPolicyDefinitions"]
+        assert "DINE-Private-DNS-Azure-Site-Recovery-Backup" in global_expr, (
+            "Expected globalPolicyDefinitions to filter out the un-scoped single-region Backup built-in policy."
+        )
+        regional_expr = arm["variables"]["regionalPolicyDefinitions"]
+        for expected_ref in (
+            "DINE-Private-DNS-Azure-Backup-{0}",
+            "DINE-Private-DNS-Azure-ContainerApps-{0}",
+            "DINE-Private-DNS-Azure-DataExplorer-{0}",
+            "DINE-Private-DNS-Azure-Prometheus-{0}",
+        ):
+            assert expected_ref in regional_expr, f"Missing regional policy template {expected_ref} in regionalPolicyDefinitions."
+
+        # Verify every policy initiative parameter referenced in regionalPolicyDefinitions exists in Deploy-Private-DNS-Zones.json
+        initiative = json.loads(INITIATIVE_JSON.read_text(encoding="utf-8"))
+        declared_init_params = set(initiative["properties"]["parameters"].keys())
+        referenced_init_params = set(re.findall(r"parameters\(''([^']+)''\)", regional_expr))
+        unknown_params = sorted(referenced_init_params - declared_init_params)
+        assert not unknown_params, f"regionalPolicyDefinitions references undeclared initiative parameters: {unknown_params}"
+
+        # Verify compiled policy params include swedencentral as an additional region
+        compiled_policy_params = json.loads(policy_params_out.read_text(encoding="utf-8"))
+        assert compiled_policy_params["parameters"]["additionalDnsZoneRegions"]["value"] == ["swedencentral"], (
+            f"Unexpected additionalDnsZoneRegions in main.bicepparam: {compiled_policy_params['parameters']['additionalDnsZoneRegions']}"
+        )
+
         # Verify leading '[' inside vendored custom policy definitions is ARM-escaped ('[[')
         fxv_dicts = [v for k, v in arm["variables"].items() if k.startswith("$fxv#") and isinstance(v, dict)]
         assert len(fxv_dicts) == 3, f"Expected 3 loadJsonContent custom policy variables, found {len(fxv_dicts)}"
@@ -104,9 +133,12 @@ def check_bicep_build() -> None:
         sample_loc = cog_var["properties"]["policyRule"]["then"]["details"]["deployment"]["properties"]["parameters"]["location"]["value"]
         assert sample_loc == "[[field('location')]", f"Unexpected ARM escaping for custom policy definition: {sample_loc!r}"
 
-        # Verify initiative resource depends on all 3 custom definitions
+        # Verify initiative resource depends on all 3 custom definitions and uses combinedPolicyDefinitions
         set_def = next(r for r in arm["resources"] if r["type"] == "Microsoft.Authorization/policySetDefinitions")
         assert len(set_def.get("dependsOn", [])) == 3, f"Expected 3 dependsOn entries on policySetDefinitions, got {set_def.get('dependsOn')}"
+        assert set_def["properties"]["policyDefinitions"] == "[variables('combinedPolicyDefinitions')]", (
+            f"Expected policySetDefinitions to use combinedPolicyDefinitions, got: {set_def['properties']['policyDefinitions']}"
+        )
 
         # Verify Policy Assignment passes both effect and effect1 (with capital 'Disabled')
         assignment = next(r for r in arm["resources"] if r["type"] == "Microsoft.Authorization/policyAssignments")

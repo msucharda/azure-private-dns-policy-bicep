@@ -4,8 +4,12 @@ using './main.bicep'
 param dnsZoneSubscriptionId = '00000000-0000-0000-0000-000000000000'
 param dnsZoneResourceGroupName = 'rg-connectivity-private-dns'
 
-// Primary region for regional CAF zone resolution (must match primaryRegion in infra/dns-zones/main.bicepparam)
+// Primary region and additional regions for regional CAF Private DNS policies
+// (must match primaryRegion and additionalRegions used when creating the DNS zones)
 param dnsZoneRegion = 'westeurope'
+param additionalDnsZoneRegions = [
+  'swedencentral'
+]
 param identityLocation = 'westeurope'
 
 // Policy assignment configuration

@@ -5,8 +5,9 @@ Generic Bicep deployment package for centralized Azure Private Link DNS auto-reg
 ## Design choices
 
 - **All CAF Private DNS zones created first (Step 1)**: `infra/dns-zones/main.bicep` deploys all **84 CAF Private DNS zones** (78 global + 6 regional, covering the union of AVM `avm/ptn/network/private-link-private-dns-zones` and ALZ Library v2.6.1) into the centralized connectivity/hub subscription before the policy initiative is assigned.
-- **Management Group policy initiative (Step 2)**: `infra/policy/main.bicep` deploys the vendored official **ALZ Library v2.6.1** (`Deploy-Private-DNS-Zones`, commit `8f5b9db5c624b2e16666ca57af87fbf3cc3b4a67`):
-  - **71 policy definitions** (59 built-in + 12 references to 3 custom MG-scoped definitions: `Deploy-Private-DNS-CognitiveServices` with 3-zone Foundry/OpenAI/Cognitive Services support, `Deploy-Private-DNS-Generic`, and `Deploy-Private-DNS-Generic-MultiZone`).
+- **Management Group policy initiative (Step 2)**: `infra/policy/main.bicep` deploys the vendored official **ALZ Library v2.6.1** (`Deploy-Private-DNS-Zones`, commit `8f5b9db5c624b2e16666ca57af87fbf3cc3b4a67`) extended for multi-region support:
+  - **70 global policy references** from ALZ v2.6.1 (58 built-in + 12 references to 3 custom MG-scoped definitions: `Deploy-Private-DNS-CognitiveServices` with 3-zone Foundry/OpenAI/Cognitive Services support, `Deploy-Private-DNS-Generic`, and `Deploy-Private-DNS-Generic-MultiZone`).
+  - **4 location-scoped regional policy references per configured region** (`dnsZoneRegion` + `additionalDnsZoneRegions`), generated via `Deploy-Private-DNS-Generic-MultiZone` (replacing the un-scoped preview built-in Backup policy): **Azure Backup** (`privatelink.{regionCode}.backup.windowsazure.com` + blob/queue), **Azure Container Apps** (`privatelink.{regionName}.azurecontainerapps.io`), **Azure Data Explorer** (`privatelink.{regionName}.kusto.windows.net` + blob/queue/table), and **Azure Managed Prometheus** (`privatelink.{regionName}.prometheus.monitor.azure.com`).
 - **Simplified RBAC model**: Policy Assignment uses a **System-Assigned Managed Identity** with two built-in role assignments:
   1. `Network Contributor` (`4d97b98b-1d4f-4787-a291-c67834d212e7`) on the target Management Group.
   2. `Private DNS Zone Contributor` (`b12aa53e-6015-4669-85d0-8515ebb3ae7f`) on the centralized hub Private DNS Resource Group.
@@ -99,6 +100,7 @@ Review the printed table and `existing-subscriptions.json`. Remove any subscript
   -DnsZoneSubscriptionId "<hub-connectivity-subscription-id>" `
   -DnsZoneResourceGroupName "rg-connectivity-private-dns" `
   -DnsZoneRegion "westeurope" `
+  -AdditionalDnsZoneRegions @("swedencentral") `
   -ExemptionsFile ".\existing-subscriptions.json" `
   -WhatIf
 
@@ -108,10 +110,15 @@ Review the printed table and `existing-subscriptions.json`. Remove any subscript
   -DnsZoneSubscriptionId "<hub-connectivity-subscription-id>" `
   -DnsZoneResourceGroupName "rg-connectivity-private-dns" `
   -DnsZoneRegion "westeurope" `
+  -AdditionalDnsZoneRegions @("swedencentral") `
   -ExemptionsFile ".\existing-subscriptions.json"
 ```
 
-> **Note on `dnsZoneRegion`**: The ALZ initiative resolves regional zone names (`privatelink.{regionCode}.backup.windowsazure.com`, `privatelink.{regionName}.azmk8s.io`, `privatelink.{regionName}.kusto.windows.net`, `{regionName}.data.privatelink.azurecr.io`) using `-DnsZoneRegion`. It must match `-PrimaryRegion` used in Step 1.
+> **Note on multi-region DNS (`dnsZoneRegion` + `additionalDnsZoneRegions`)**:
+> - Pass `-AdditionalDnsZoneRegions` matching `-AdditionalRegions` from Step 1 (e.g., `@("swedencentral")`).
+> - For each configured region, `infra/policy/main.bicep` generates mutually exclusive, location-scoped (`location == <region>`) policy references for **Azure Backup**, **Azure Container Apps**, **Azure Data Explorer**, and **Azure Managed Prometheus**.
+> - Azure Policy matches on the Private Endpoint's `location`; create regional Private Endpoints in the same region as their target PaaS resource.
+> - **ACR** records (including regional data endpoints) are automatically registered in the global `privatelink.azurecr.io` zone; **AKS** private cluster DNS (`privatelink.{regionName}.azmk8s.io`) is configured directly on the cluster (`privateDNSZone`) rather than via Private Endpoint policy.
 
 ### Step 4 — Verify and audit exemptions
 
